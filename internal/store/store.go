@@ -72,18 +72,51 @@ func (s *Store) EventExists(ctx context.Context, eventID string) (bool, error) {
 	return true, nil
 }
 
-// InsertEvent stores the raw delivery.
-func (s *Store) InsertEvent(ctx context.Context, e Event) error {
-	_, err := s.pool.Exec(ctx,
+// InsertEvent stores the raw delivery. It uses ON CONFLICT DO NOTHING so that
+// a duplicate event_id is silently skipped. Returns true if the row was
+// actually inserted (i.e. it was not a duplicate).
+func (s *Store) InsertEvent(ctx context.Context, e Event) (inserted bool, err error) {
+	tag, err := s.pool.Exec(ctx,
 		`INSERT INTO events (event_id, call_id, account_id, payload)
-		 VALUES ($1, $2, $3, $4)`,
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
 		e.EventID, e.CallID, e.AccountID, e.Payload)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// insertEventTx is like InsertEvent but runs inside an existing transaction.
+func (s *Store) insertEventTx(ctx context.Context, tx pgx.Tx, e Event) (inserted bool, err error) {
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO events (event_id, call_id, account_id, payload)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
+		e.EventID, e.CallID, e.AccountID, e.Payload)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // UpsertCall creates or refreshes the call record for this event.
 func (s *Store) UpsertCall(ctx context.Context, e Event) error {
 	_, err := s.pool.Exec(ctx,
+		`INSERT INTO calls (call_id, account_id, status, duration_sec, recording_url, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, now())
+		 ON CONFLICT (call_id) DO UPDATE SET
+		     status        = EXCLUDED.status,
+		     duration_sec  = EXCLUDED.duration_sec,
+		     recording_url = EXCLUDED.recording_url,
+		     updated_at    = now()`,
+		e.CallID, e.AccountID, e.Status, e.DurationSec, e.RecordingURL)
+	return err
+}
+
+// upsertCallTx is like UpsertCall but runs inside an existing transaction.
+func (s *Store) upsertCallTx(ctx context.Context, tx pgx.Tx, e Event) error {
+	_, err := tx.Exec(ctx,
 		`INSERT INTO calls (call_id, account_id, status, duration_sec, recording_url, updated_at)
 		 VALUES ($1, $2, $3, $4, $5, now())
 		 ON CONFLICT (call_id) DO UPDATE SET
@@ -113,6 +146,55 @@ func (s *Store) IncrementAccountStats(ctx context.Context, accountID string, dur
 		     total_duration_sec = account_stats.total_duration_sec + EXCLUDED.total_duration_sec`,
 		accountID, durationSec)
 	return err
+}
+
+// incrementAccountStatsTx is like IncrementAccountStats but runs inside an
+// existing transaction.
+func (s *Store) incrementAccountStatsTx(ctx context.Context, tx pgx.Tx, accountID string, durationSec int) error {
+	_, err := tx.Exec(ctx,
+		`INSERT INTO account_stats (account_id, call_count, total_duration_sec)
+		 VALUES ($1, 1, $2)
+		 ON CONFLICT (account_id) DO UPDATE SET
+		     call_count         = account_stats.call_count + 1,
+		     total_duration_sec = account_stats.total_duration_sec + EXCLUDED.total_duration_sec`,
+		accountID, durationSec)
+	return err
+}
+
+// IngestEvent atomically inserts the event, upserts the call, and increments
+// account stats inside a single transaction. If the event_id already exists
+// the transaction is rolled back and inserted returns false.
+func (s *Store) IngestEvent(ctx context.Context, e Event) (inserted bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	inserted, err = s.insertEventTx(ctx, tx, e)
+	if err != nil {
+		return false, err
+	}
+	if !inserted {
+		_ = tx.Rollback(ctx)
+		return false, nil
+	}
+
+	if err = s.upsertCallTx(ctx, tx, e); err != nil {
+		return false, err
+	}
+	if err = s.incrementAccountStatsTx(ctx, tx, e.AccountID, e.DurationSec); err != nil {
+		return false, err
+	}
+
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // AccountStats reads the durable aggregate. A missing account reads as zero.
