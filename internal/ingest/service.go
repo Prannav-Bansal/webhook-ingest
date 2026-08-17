@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -22,11 +23,30 @@ type Service struct {
 	cache *stats.Cache
 	rdb   *redis.Client
 	log   *slog.Logger
+
+	// bgCtx is a long-lived context for background goroutines.  It is
+	// independent of any individual HTTP request so that work started
+	// asynchronously is not cancelled when the handler returns.
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+
+	// wg tracks in-flight background goroutines so that Stop() can wait
+	// for them to finish during graceful shutdown.
+	wg sync.WaitGroup
 }
 
 // New builds a Service.
 func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *Service {
-	return &Service{store: s, cache: c, rdb: rdb, log: log}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Service{store: s, cache: c, rdb: rdb, log: log, bgCtx: ctx, bgCancel: cancel}
+}
+
+// Stop cancels the background context and waits for all in-flight goroutines
+// to finish.  Call this during graceful shutdown after the HTTP server has
+// stopped accepting new requests.
+func (s *Service) Stop() {
+	s.bgCancel()
+	s.wg.Wait()
 }
 
 // Stats returns the cached totals for an account.
@@ -37,15 +57,6 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 // Ingest stores a delivery and kicks off processing. Processing runs
 // asynchronously so the provider gets a fast acknowledgement.
 func (s *Service) Ingest(ctx context.Context, evt Event) error {
-	exists, err := s.store.EventExists(ctx, evt.EventID)
-	if err != nil {
-		return err
-	}
-	if exists {
-		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
-		return nil
-	}
-
 	payload, err := json.Marshal(evt)
 	if err != nil {
 		return err
@@ -61,22 +72,28 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 		OccurredAt:   evt.OccurredAt,
 		Payload:      payload,
 	}
-	if err := s.store.InsertEvent(ctx, rec); err != nil {
+
+	inserted, err := s.store.IngestEvent(ctx, rec)
+	if err != nil {
 		return err
 	}
-	if err := s.store.UpsertCall(ctx, rec); err != nil {
-		return err
+	if !inserted {
+		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
+		return nil
 	}
-	if err := s.store.IncrementAccountStats(ctx, rec.AccountID, rec.DurationSec); err != nil {
-		return err
-	}
+
 	s.cache.Record(rec.AccountID, rec.DurationSec)
 
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
+		s.wg.Add(1)
 		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
+			defer s.wg.Done()
+			if err := s.processRecording(s.bgCtx, rec); err != nil {
+				s.log.Error("processRecording failed",
+					"call_id", rec.CallID,
+					"err", err,
+				)
 			}
 		}()
 	}
